@@ -1,6 +1,8 @@
 use crate::handoff::is_rate_limit_error;
-use crate::providers::{extract_first_str, stream_process, AgentProvider, TurnRequest};
-use crate::types::{ModelInfo, ProviderKind, StreamEvent};
+use crate::providers::{
+    extract_first_str, parse_usage_value, stream_process, AgentProvider, TurnRequest,
+};
+use crate::types::{AttachmentKind, ModelInfo, ProviderKind, StreamEvent};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -118,6 +120,14 @@ impl AgentProvider for CodexProvider {
             cmd.args(["resume", sid]);
         } else {
             cmd.args(["-C", &req.workspace.to_string_lossy()]);
+            cmd.args([
+                "-s",
+                if req.safe_mode {
+                    "workspace-write"
+                } else {
+                    "danger-full-access"
+                },
+            ]);
         }
 
         cmd.arg("--json");
@@ -125,9 +135,32 @@ impl AgentProvider for CodexProvider {
         if let Some(model) = &req.model {
             cmd.args(["-m", model]);
         }
+        if req.web_search {
+            cmd.args(["-c", "web_search=\"live\""]);
+        }
+
+        let mut prompt_with_attachments = req.prompt.clone();
+        let mut non_images = Vec::new();
+        for att in &req.attachments {
+            if att.kind == AttachmentKind::Image {
+                cmd.args(["-i", &att.path]);
+            } else {
+                non_images.push(att);
+            }
+        }
+        if !non_images.is_empty() {
+            prompt_with_attachments.push_str("\n\n[ATTACHED FILES/VIDEOS]");
+            for att in non_images {
+                prompt_with_attachments.push_str(&format!(
+                    "\n- [{}] {}",
+                    att.kind.label(),
+                    att.path
+                ));
+            }
+        }
 
         cmd.arg("--");
-        cmd.arg(&req.prompt);
+        cmd.arg(&prompt_with_attachments);
 
         stream_process(cmd, tx, cancel_rx, move |line, tx| {
             let trimmed = line.trim();
@@ -142,6 +175,16 @@ impl AgentProvider for CodexProvider {
                 }
 
                 let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if event_type == "thread.started" || event_type == "turn.started" {
+                    let _ = tx.send(StreamEvent::ToolNote("Thinking...".to_string()));
+                    return;
+                }
+                if event_type == "turn.completed" {
+                    if let Some(usage) = val.get("usage").and_then(parse_usage_value) {
+                        let _ = tx.send(StreamEvent::Usage(usage));
+                    }
+                    return;
+                }
                 if event_type == "error" || event_type == "turn.failed" {
                     let msg = val
                         .get("error")
@@ -157,17 +200,54 @@ impl AgentProvider for CodexProvider {
                     return;
                 }
 
-                // Codex JSONL emits item.completed / item.updated with item.type == "agent_message"
+                // Codex JSONL emits item.started / item.updated / item.completed
                 if let Some(item) = val.get("item") {
                     let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     if item_type == "agent_message" && event_type == "item.completed" {
                         if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
                             let _ = tx.send(StreamEvent::TextDelta(text.to_string()));
                         }
+                    } else if item_type == "reasoning" {
+                        let summary = item
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.lines().next().unwrap_or("").chars().take(60).collect::<String>())
+                            .unwrap_or_default();
+                        let note = if summary.is_empty() {
+                            "Thinking...".to_string()
+                        } else {
+                            format!("Thinking: {summary}")
+                        };
+                        let _ = tx.send(StreamEvent::ToolNote(note));
                     } else if item_type == "command_execution" && event_type == "item.started" {
                         if let Some(cmd_str) = item.get("command").and_then(|v| v.as_str()) {
-                            let _ = tx.send(StreamEvent::ToolNote(format!("cmd: {cmd_str}")));
+                            let _ = tx.send(StreamEvent::ToolNote(format!("Running: {cmd_str}")));
                         }
+                    } else if item_type == "file_change" {
+                        let path = item
+                            .get("changes")
+                            .and_then(|c| c.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|f| f.get("path"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let note = if path.is_empty() {
+                            "Editing file(s)...".to_string()
+                        } else {
+                            format!("Editing {path}")
+                        };
+                        let _ = tx.send(StreamEvent::ToolNote(note));
+                    } else if item_type == "mcp_tool_call" && event_type == "item.started" {
+                        let tool = extract_first_str(item, &["tool", "name"]).unwrap_or("mcp");
+                        let _ = tx.send(StreamEvent::ToolNote(format!("Calling tool: {tool}")));
+                    } else if item_type == "web_search" {
+                        let q = extract_first_str(item, &["query"]).unwrap_or("");
+                        let note = if q.is_empty() {
+                            "Searching web...".to_string()
+                        } else {
+                            format!("Web search: {q}")
+                        };
+                        let _ = tx.send(StreamEvent::ToolNote(note));
                     }
                 } else if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
                     let _ = tx.send(StreamEvent::TextDelta(delta.to_string()));

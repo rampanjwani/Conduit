@@ -97,13 +97,13 @@ pub async fn build_handoff_prompt(
     target_provider: ProviderKind,
     reason: Option<&str>,
 ) -> String {
-    let relevant: Vec<&ChatMessage> = session
-        .messages
+    let uncompacted_start = session.compacted_until.min(session.messages.len());
+    let relevant: Vec<&ChatMessage> = session.messages[uncompacted_start..]
         .iter()
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .collect();
 
-    if relevant.is_empty() {
+    if relevant.is_empty() && session.compacted_summary.is_none() {
         return pending_prompt.to_string();
     }
 
@@ -124,14 +124,24 @@ pub async fn build_handoff_prompt(
         ));
     }
 
-    // 1. Original goal (first user message)
-    if let Some(first_user) = relevant.iter().find(|m| m.role == MessageRole::User) {
+    // 1. Original goal (first user message across entire session)
+    if let Some(first_user) = session
+        .messages
+        .iter()
+        .find(|m| m.role == MessageRole::User)
+    {
         out.push_str("\n## Original Goal\n");
         out.push_str(&truncate_chars(&first_user.content, 800));
         out.push('\n');
     }
 
-    // 2. Condensed earlier turns if history is longer than MAX_RECENT_MESSAGES
+    if let Some(summary) = &session.compacted_summary {
+        out.push_str("\n## Compacted Checkpoint\n");
+        out.push_str(&truncate_chars(summary, MAX_SUMMARY_CHARS));
+        out.push('\n');
+    }
+
+    // 2. Condensed earlier turns if uncompacted history is longer than MAX_RECENT_MESSAGES
     if relevant.len() > MAX_RECENT_MESSAGES {
         let split_idx = relevant.len() - MAX_RECENT_MESSAGES;
         let mut earlier = String::new();
@@ -199,6 +209,7 @@ mod tests {
             provider: None,
             model: None,
             timestamp: Utc::now(),
+            attachments: Vec::new(),
         });
         session.messages.push(ChatMessage {
             id: "2".to_string(),
@@ -207,6 +218,7 @@ mod tests {
             provider: Some(ProviderKind::Codex),
             model: Some("o3".to_string()),
             timestamp: Utc::now(),
+            attachments: Vec::new(),
         });
 
         let handoff = build_handoff_prompt(

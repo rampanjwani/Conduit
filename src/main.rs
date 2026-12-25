@@ -1,9 +1,17 @@
 mod app;
+mod computer;
+mod daemon;
 mod handoff;
+mod mcp;
+mod plugins;
 mod providers;
+mod quota;
+mod skills;
 mod store;
 mod types;
 mod ui;
+mod web_mcp;
+mod workflow;
 
 use crate::app::{ActiveModal, App};
 use crate::providers::ProviderRegistry;
@@ -26,15 +34,58 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn parse_cli_args() -> (PathBuf, PathBuf, ProviderKind, Option<String>) {
+enum CliMode {
+    Tui,
+    Serve { bind: String },
+    Attach { addr: String },
+    McpComputer,
+    McpWeb,
+}
+
+fn parse_cli_args() -> (CliMode, PathBuf, PathBuf, ProviderKind, Option<String>) {
+    let mut mode = CliMode::Tui;
     let mut workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut sessions_dir = JsonlSessionStore::default_dir();
     let mut provider = ProviderKind::Antigravity;
     let mut model = None;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if let Some(first) = args.peek().map(String::as_str) {
+        match first {
+            "serve" => {
+                args.next();
+                mode = CliMode::Serve {
+                    bind: "0.0.0.0:7878".to_string(),
+                };
+            }
+            "attach" => {
+                args.next();
+                let addr = args
+                    .next()
+                    .unwrap_or_else(|| "127.0.0.1:7878".to_string());
+                mode = CliMode::Attach { addr };
+            }
+            "mcp-computer" => {
+                args.next();
+                mode = CliMode::McpComputer;
+            }
+            "mcp-web" => {
+                args.next();
+                mode = CliMode::McpWeb;
+            }
+            _ => {}
+        }
+    }
+
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--bind" => {
+                if let Some(v) = args.next() {
+                    if let CliMode::Serve { bind } = &mut mode {
+                        *bind = v;
+                    }
+                }
+            }
             "--dir" | "-C" => {
                 if let Some(v) = args.next() {
                     workspace = PathBuf::from(v);
@@ -59,12 +110,26 @@ fn parse_cli_args() -> (PathBuf, PathBuf, ProviderKind, Option<String>) {
         }
     }
 
-    (workspace, sessions_dir, provider, model)
+    (mode, workspace, sessions_dir, provider, model)
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (workspace, sessions_dir, initial_provider, initial_model) = parse_cli_args();
+    let (mode, workspace, sessions_dir, initial_provider, initial_model) = parse_cli_args();
+
+    let remote_addr = match mode {
+        CliMode::Serve { bind } => {
+            return daemon::run_daemon_server(&bind, workspace).await;
+        }
+        CliMode::McpComputer => {
+            return computer::run_mcp_computer_server().await;
+        }
+        CliMode::McpWeb => {
+            return web_mcp::run_mcp_web_server().await;
+        }
+        CliMode::Attach { addr } => Some(addr),
+        CliMode::Tui => None,
+    };
 
     let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(sessions_dir)?);
     let registry = Arc::new(ProviderRegistry::new());
@@ -74,6 +139,7 @@ async fn main() -> Result<()> {
         registry,
         initial_provider,
         initial_model,
+        remote_addr,
     )
     .await;
 
@@ -205,7 +271,7 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
                     app.switcher_provider = app.switcher_provider.next();
                     app.switcher_selected = 0;
                     if !app.models_cache.contains_key(&app.switcher_provider) {
-                        app.refresh_models(app.switcher_provider).await;
+                        app.spawn_refresh_models(app.switcher_provider);
                     }
                 }
                 KeyCode::Up => {
@@ -275,6 +341,188 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
             }
             return;
         }
+        ActiveModal::SkillsPicker => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Up => {
+                    app.skills_selected = app.skills_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    let len = app.filtered_skills().len();
+                    if app.skills_selected + 1 < len {
+                        app.skills_selected += 1;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ')
+                    if key.code == KeyCode::Enter || app.skills_filter.is_empty() =>
+                {
+                    if let Some(name) = app
+                        .filtered_skills()
+                        .get(app.skills_selected)
+                        .map(|s| s.name.clone())
+                    {
+                        app.toggle_skill(&name);
+                    }
+                }
+                KeyCode::Backspace => {
+                    app.skills_filter.pop();
+                    app.skills_selected = 0;
+                }
+                KeyCode::Char(c) => {
+                    app.skills_filter.push(c);
+                    app.skills_selected = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::McpManager => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Up => {
+                    app.mcp_selected = app.mcp_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if app.mcp_selected + 1 < app.mcp_servers.len() {
+                        app.mcp_selected += 1;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    app.toggle_mcp_selected();
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    app.spawn_mcp_sync();
+                }
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::PluginsManager => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Up => {
+                    app.plugins_selected = app.plugins_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if app.plugins_selected + 1 < app.plugins_list.len() {
+                        app.plugins_selected += 1;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    app.toggle_plugin_selected();
+                }
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::UsageDashboard => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    app.open_usage_dashboard();
+                }
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::DiffViewer => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Up => {
+                    app.diff_selected = app.diff_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if app.diff_selected + 1 < app.diff_entries.len() {
+                        app.diff_selected += 1;
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    app.revert_selected_diff().await;
+                }
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::CompareArena => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Char('1') => app.pick_compare_winner(ProviderKind::Antigravity).await,
+                KeyCode::Char('2') => app.pick_compare_winner(ProviderKind::Codex).await,
+                KeyCode::Char('3') => app.pick_compare_winner(ProviderKind::OpenCode).await,
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::PresetPicker => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Up => {
+                    app.preset_selected = app.preset_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if app.preset_selected + 1 < app.presets.len() {
+                        app.preset_selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(p) = app.presets.get(app.preset_selected).cloned() {
+                        app.modal = ActiveModal::None;
+                        app.apply_preset(p).await;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::SearchSessions => {
+            match key.code {
+                KeyCode::Esc => app.modal = ActiveModal::None,
+                KeyCode::Up => {
+                    app.search_selected = app.search_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if app.search_selected + 1 < app.search_hits.len() {
+                        app.search_selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(hit) = app.search_hits.get(app.search_selected).cloned() {
+                        if let Ok(loaded) = app.store.load_session(&hit.session_id).await {
+                            app.session = loaded;
+                            app.scroll_from_bottom = 0;
+                            app.status_message = format!("Opened session: {}", hit.title);
+                        }
+                    }
+                    app.modal = ActiveModal::None;
+                }
+                KeyCode::Backspace => {
+                    app.search_query.pop();
+                    app.run_search_sessions();
+                }
+                KeyCode::Char(c) => {
+                    app.search_query.push(c);
+                    app.run_search_sessions();
+                }
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::ApprovalGate { prompt, attachments } => {
+            let p = prompt.clone();
+            let a = attachments.clone();
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    app.modal = ActiveModal::None;
+                    app.execute_user_prompt(p, a).await;
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    app.modal = ActiveModal::None;
+                    app.status_message = "Action denied by user.".to_string();
+                }
+                _ => {}
+            }
+            return;
+        }
         ActiveModal::RateLimitFailover {
             limited_provider,
             reason,
@@ -295,9 +543,11 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Enter => {
                     app.modal = ActiveModal::None;
                     if let Some(prompt) = app.pending_retry_prompt.clone() {
+                        let atts = app.pending_retry_attachments.clone();
                         app.switch_provider_and_model(suggested, None).await;
                         app.start_turn(
                             prompt,
+                            atts,
                             Some(format!("{} hit rate limit", limited.display_name())),
                         )
                         .await;
@@ -332,6 +582,34 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
                 }
                 return;
             }
+            KeyCode::Char('t') => {
+                app.toggle_tool_notes();
+                return;
+            }
+            KeyCode::Char('b') => {
+                app.toggle_sidebar();
+                return;
+            }
+            KeyCode::Char('j') => {
+                if !app.is_running {
+                    app.insert_newline();
+                }
+                return;
+            }
+            KeyCode::Char('v') => {
+                if !app.is_running {
+                    app.paste_from_clipboard();
+                }
+                return;
+            }
+            KeyCode::Left => {
+                app.move_cursor_word_left();
+                return;
+            }
+            KeyCode::Right => {
+                app.move_cursor_word_right();
+                return;
+            }
             KeyCode::Char('c') => {
                 if let Some(text) = app.extract_selected_text() {
                     app.copy_to_clipboard(&text);
@@ -340,6 +618,47 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
                     app.cancel_running();
                 } else {
                     app.should_quit = true;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('c') {
+        app.copy_last_response();
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('k') {
+        app.copy_last_code_block();
+        return;
+    }
+
+    if app.show_sidebar && key.code == KeyCode::Tab && app.filtered_slash_commands().is_empty() {
+        app.sidebar_focused = !app.sidebar_focused;
+        return;
+    }
+
+    if app.show_sidebar && app.sidebar_focused {
+        match key.code {
+            KeyCode::Esc => {
+                app.sidebar_focused = false;
+                return;
+            }
+            KeyCode::Up => {
+                app.sidebar_selected = app.sidebar_selected.saturating_sub(1);
+                return;
+            }
+            KeyCode::Down => {
+                if app.sidebar_selected + 1 < app.sidebar_files.len() {
+                    app.sidebar_selected += 1;
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(f) = app.sidebar_files.get(app.sidebar_selected).cloned() {
+                    app.attach_path(&f.rel_path);
+                    app.sidebar_focused = false;
                 }
                 return;
             }
@@ -402,6 +721,15 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     match key.code {
+        KeyCode::Enter
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+        {
+            if !app.is_running {
+                app.insert_newline();
+            }
+        }
         KeyCode::Enter => app.submit_input().await,
         KeyCode::PageUp => {
             let max = app.max_scroll.get();
@@ -410,12 +738,22 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::PageDown => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(8);
         }
-        KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) || app.input.is_empty() => {
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
             let max = app.max_scroll.get();
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(2).min(max);
         }
-        KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) || app.input.is_empty() => {
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(2);
+        }
+        KeyCode::Up => {
+            if !app.is_running {
+                app.move_cursor_up_or_history();
+            }
+        }
+        KeyCode::Down => {
+            if !app.is_running {
+                app.move_cursor_down_or_history();
+            }
         }
         KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) || app.input.is_empty() => {
             app.scroll_from_bottom = app.max_scroll.get();
@@ -423,26 +761,13 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) || app.input.is_empty() => {
             app.scroll_from_bottom = 0;
         }
-        KeyCode::Left => {
-            app.cursor_pos = app.cursor_pos.saturating_sub(1);
-        }
-        KeyCode::Right => {
-            if app.cursor_pos < app.input.len() {
-                app.cursor_pos += 1;
-            }
-        }
-        KeyCode::Backspace => {
-            if app.cursor_pos > 0 && app.cursor_pos <= app.input.len() {
-                app.cursor_pos -= 1;
-                app.input.remove(app.cursor_pos);
-                app.slash_selected = 0;
-            }
-        }
-        KeyCode::Char(c) => {
-            app.input.insert(app.cursor_pos, c);
-            app.cursor_pos += c.len_utf8();
-            app.slash_selected = 0;
-        }
+        KeyCode::Home => app.move_cursor_line_start(),
+        KeyCode::End => app.move_cursor_line_end(),
+        KeyCode::Left => app.move_cursor_left(),
+        KeyCode::Right => app.move_cursor_right(),
+        KeyCode::Backspace => app.backspace(),
+        KeyCode::Delete => app.delete_char(),
+        KeyCode::Char(c) => app.insert_char(c),
         _ => {}
     }
 }

@@ -3,7 +3,7 @@ pub mod codex;
 pub mod opencode;
 
 use crate::handoff::is_rate_limit_error;
-use crate::types::{ModelInfo, ProviderKind, StreamEvent};
+use crate::types::{Attachment, ModelInfo, ProviderKind, StreamEvent, UsageStats};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -21,6 +21,10 @@ pub struct TurnRequest {
     pub model: Option<String>,
     pub workspace: PathBuf,
     pub native_session_id: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub safe_mode: bool,
+    pub use_warm: bool,
+    pub web_search: bool,
 }
 
 #[async_trait]
@@ -151,4 +155,38 @@ pub fn extract_first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
         }
     }
     None
+}
+
+pub fn parse_usage_value(val: &Value) -> Option<UsageStats> {
+    let input_tokens = val
+        .get("input_tokens")
+        .or_else(|| val.get("input"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output_tokens = val
+        .get("output_tokens")
+        .or_else(|| val.get("output"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_tokens = val
+        .get("total_tokens")
+        .or_else(|| val.get("total"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(input_tokens + output_tokens);
+    let cost_usd = val
+        .get("cost")
+        .or_else(|| val.get("cost_usd"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+
+    if input_tokens == 0 && output_tokens == 0 && total_tokens == 0 && cost_usd == 0.0 {
+        None
+    } else {
+        Some(UsageStats {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cost_usd,
+        })
+    }
 }

@@ -1,17 +1,21 @@
 use crate::handoff::is_rate_limit_error;
-use crate::providers::{extract_first_str, stream_process, AgentProvider, TurnRequest};
+use crate::providers::{
+    extract_first_str, parse_usage_value, stream_process, AgentProvider, TurnRequest,
+};
 use crate::types::{ModelInfo, ProviderKind, StreamEvent};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use std::sync::Arc;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, watch, Mutex};
 
 pub struct OpenCodeProvider {
     bin_path: PathBuf,
     use_cmd_wrapper: bool,
+    warm_server: Arc<Mutex<Option<(u16, Child)>>>,
 }
 
 impl OpenCodeProvider {
@@ -31,6 +35,7 @@ impl OpenCodeProvider {
             return Self {
                 bin_path: exe,
                 use_cmd_wrapper: false,
+                warm_server: Arc::new(Mutex::new(None)),
             };
         }
 
@@ -41,13 +46,38 @@ impl OpenCodeProvider {
             return Self {
                 bin_path: cmd,
                 use_cmd_wrapper: cfg!(windows),
+                warm_server: Arc::new(Mutex::new(None)),
             };
         }
 
         Self {
             bin_path: PathBuf::from("opencode"),
             use_cmd_wrapper: false,
+            warm_server: Arc::new(Mutex::new(None)),
         }
+    }
+
+    async fn ensure_warm_server(&self, workspace: &std::path::Path) -> Option<String> {
+        let mut guard = self.warm_server.lock().await;
+        if let Some((port, child)) = guard.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                return Some(format!("http://127.0.0.1:{port}"));
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        drop(listener);
+
+        let mut cmd = self.base_command();
+        cmd.current_dir(workspace);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.args(["serve", "--port", &port.to_string()]);
+        let child = cmd.spawn().ok()?;
+        *guard = Some((port, child));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        Some(format!("http://127.0.0.1:{port}"))
     }
 
     fn base_command(&self) -> Command {
@@ -114,11 +144,23 @@ impl AgentProvider for OpenCodeProvider {
         cmd.stdin(Stdio::null());
         cmd.args(["run", "--format", "json"]);
 
+        if req.use_warm {
+            if let Some(url) = self.ensure_warm_server(&req.workspace).await {
+                cmd.args(["--server", &url]);
+            }
+        }
+        if !req.safe_mode {
+            cmd.arg("--auto");
+        }
+
         if let Some(model) = &req.model {
             cmd.args(["-m", model]);
         }
         if let Some(sid) = &req.native_session_id {
             cmd.args(["-s", sid]);
+        }
+        for att in &req.attachments {
+            cmd.args(["-f", &att.path]);
         }
         cmd.arg("--");
         cmd.arg(&req.prompt);
@@ -148,7 +190,9 @@ impl AgentProvider for OpenCodeProvider {
                     return;
                 }
 
-                if event_type == "text" {
+                if event_type == "step_start" || event_type == "reasoning" {
+                    let _ = tx.send(StreamEvent::ToolNote("Thinking...".to_string()));
+                } else if event_type == "text" {
                     if let Some(text) = val
                         .get("part")
                         .and_then(|p| p.get("text"))
@@ -158,12 +202,51 @@ impl AgentProvider for OpenCodeProvider {
                         let _ = tx.send(StreamEvent::TextDelta(text.to_string()));
                     }
                 } else if event_type == "tool_use" {
-                    if let Some(tool) = val
-                        .get("part")
-                        .and_then(|p| p.get("tool"))
-                        .and_then(|v| v.as_str())
-                    {
-                        let _ = tx.send(StreamEvent::ToolNote(format!("tool: {tool}")));
+                    if let Some(part) = val.get("part") {
+                        let tool = part
+                            .get("tool")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        let detail = part
+                            .get("state")
+                            .and_then(|s| s.get("input"))
+                            .and_then(|inp| {
+                                extract_first_str(
+                                    inp,
+                                    &["filePath", "path", "command", "pattern", "query", "url"],
+                                )
+                            })
+                            .unwrap_or("");
+                        let friendly = match tool {
+                            "read" => {
+                                if detail.is_empty() { "Reading file...".into() } else { format!("Reading {detail}") }
+                            }
+                            "edit" | "write" => {
+                                if detail.is_empty() { "Editing file...".into() } else { format!("Editing {detail}") }
+                            }
+                            "bash" => {
+                                if detail.is_empty() { "Running command...".into() } else { format!("Running: {detail}") }
+                            }
+                            "grep" | "glob" => {
+                                if detail.is_empty() { "Searching files...".into() } else { format!("Searching: {detail}") }
+                            }
+                            _ => {
+                                if detail.is_empty() {
+                                    format!("Running {tool}...")
+                                } else {
+                                    format!("{tool}: {detail}")
+                                }
+                            }
+                        };
+                        let _ = tx.send(StreamEvent::ToolNote(friendly));
+                    }
+                } else if event_type == "step_finish" {
+                    if let Some(part) = val.get("part") {
+                        if let Some(usage) = part.get("tokens").and_then(parse_usage_value) {
+                            let _ = tx.send(StreamEvent::Usage(usage));
+                        }
+                    } else if let Some(usage) = val.get("usage").and_then(parse_usage_value) {
+                        let _ = tx.send(StreamEvent::Usage(usage));
                     }
                 }
             } else if is_rate_limit_error(trimmed) {

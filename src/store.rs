@@ -1,4 +1,4 @@
-use crate::types::{ChatMessage, MessageRole, ProviderKind, Session, SessionMeta};
+use crate::types::{ChatMessage, MessageRole, ProviderKind, Session, SessionMeta, UsageStats};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -36,6 +36,21 @@ pub enum SessionRecord {
         title: String,
         timestamp: DateTime<Utc>,
     },
+    Usage(UsageStats),
+    Compact {
+        summary: String,
+        compacted_until: usize,
+        timestamp: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub workspace: String,
+    pub snippet: String,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[async_trait]
@@ -44,6 +59,7 @@ pub trait SessionStore: Send + Sync {
     async fn append_record(&self, session_id: &str, record: &SessionRecord) -> Result<()>;
     async fn load_session(&self, session_id: &str) -> Result<Session>;
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>>;
+    async fn search_sessions(&self, query: &str) -> Result<Vec<SearchHit>>;
     fn root_dir(&self) -> &Path;
 }
 
@@ -111,6 +127,9 @@ impl JsonlSessionStore {
                         messages: Vec::new(),
                         provider_sessions: Default::default(),
                         last_turn_provider: None,
+                        usage: UsageStats::default(),
+                        compacted_summary: None,
+                        compacted_until: 0,
                     });
                 }
                 SessionRecord::Message(msg) => {
@@ -148,6 +167,22 @@ impl JsonlSessionStore {
                 SessionRecord::Title { title, timestamp } => {
                     if let Some(s) = session.as_mut() {
                         s.title = title;
+                        s.updated_at = timestamp;
+                    }
+                }
+                SessionRecord::Usage(u) => {
+                    if let Some(s) = session.as_mut() {
+                        s.usage.add(&u);
+                    }
+                }
+                SessionRecord::Compact {
+                    summary,
+                    compacted_until,
+                    timestamp,
+                } => {
+                    if let Some(s) = session.as_mut() {
+                        s.compacted_summary = Some(summary);
+                        s.compacted_until = compacted_until;
                         s.updated_at = timestamp;
                     }
                 }
@@ -223,6 +258,66 @@ impl SessionStore for JsonlSessionStore {
         .await?
     }
 
+    async fn search_sessions(&self, query: &str) -> Result<Vec<SearchHit>> {
+        let root = self.root.clone();
+        let q = query.trim().to_lowercase();
+        tokio::task::spawn_blocking(move || -> Result<Vec<SearchHit>> {
+            let mut hits = Vec::new();
+            for entry in fs::read_dir(&root)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(s) = Self::parse_session_file(&path) else {
+                    continue;
+                };
+                if q.is_empty() {
+                    hits.push(SearchHit {
+                        session_id: s.id,
+                        title: s.title,
+                        workspace: s.workspace,
+                        snippet: format!("{} message(s)", s.messages.len()),
+                        updated_at: s.updated_at,
+                    });
+                    continue;
+                }
+                if s.title.to_lowercase().contains(&q) {
+                    hits.push(SearchHit {
+                        session_id: s.id,
+                        title: s.title,
+                        workspace: s.workspace,
+                        snippet: "Matched session title".to_string(),
+                        updated_at: s.updated_at,
+                    });
+                    continue;
+                }
+                if let Some(msg) = s
+                    .messages
+                    .iter()
+                    .find(|m| m.content.to_lowercase().contains(&q))
+                {
+                    let snippet: String = msg
+                        .content
+                        .replace('\n', " ")
+                        .chars()
+                        .take(90)
+                        .collect();
+                    hits.push(SearchHit {
+                        session_id: s.id,
+                        title: s.title,
+                        workspace: s.workspace,
+                        snippet,
+                        updated_at: s.updated_at,
+                    });
+                }
+            }
+            hits.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            Ok(hits)
+        })
+        .await?
+    }
+
     fn root_dir(&self) -> &Path {
         &self.root
     }
@@ -294,6 +389,7 @@ mod tests {
             provider: None,
             model: None,
             timestamp: Utc::now(),
+            attachments: Vec::new(),
         };
         store
             .append_record(&session.id, &SessionRecord::Message(msg))

@@ -74,6 +74,66 @@ pub enum MessageRole {
     Tool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    Image,
+    Video,
+    File,
+}
+
+impl AttachmentKind {
+    pub fn from_path(path: &std::path::Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" => Self::Image,
+            "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => Self::Video,
+            _ => Self::File,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Image => "img",
+            Self::Video => "vid",
+            Self::File => "file",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub path: String,
+    pub name: String,
+    pub kind: AttachmentKind,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+impl UsageStats {
+    pub fn add(&mut self, other: &UsageStats) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        if other.total_tokens > 0 {
+            self.total_tokens += other.total_tokens;
+        } else {
+            self.total_tokens += other.input_tokens + other.output_tokens;
+        }
+        self.cost_usd += other.cost_usd;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -82,6 +142,8 @@ pub struct ChatMessage {
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
     pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +172,12 @@ pub struct Session {
     pub provider_sessions: HashMap<ProviderKind, String>,
     /// Tracks which provider handled the last turn so we know when a cross-provider handoff is needed.
     pub last_turn_provider: Option<ProviderKind>,
+    /// Cumulative token/cost usage for this session.
+    pub usage: UsageStats,
+    /// Optional compacted summary of earlier turns.
+    pub compacted_summary: Option<String>,
+    /// Index of first uncompacted message.
+    pub compacted_until: usize,
 }
 
 impl Session {
@@ -126,6 +194,9 @@ impl Session {
             messages: Vec::new(),
             provider_sessions: HashMap::new(),
             last_turn_provider: None,
+            usage: UsageStats::default(),
+            compacted_summary: None,
+            compacted_until: 0,
         }
     }
 
@@ -147,6 +218,7 @@ pub enum StreamEvent {
     TextDelta(String),
     ToolNote(String),
     NativeSessionId(String),
+    Usage(UsageStats),
     RateLimited(String),
     Error(String),
     Done,
